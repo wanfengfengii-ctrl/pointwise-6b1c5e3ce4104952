@@ -6,6 +6,7 @@ from threading import Thread
 
 from desk.http import make_desk_server
 from playout.http import make_playout_server, request_json
+from tests.switch_fixture import SwitchRig, expect_lost_reply
 
 
 @contextmanager
@@ -72,6 +73,48 @@ def run_day(sample, directory, playout_url):
     return {'decisions': decisions, 'withdrawal': withdrawn, 'report': replay['report']}
 
 
+def run_switch_demo():
+    with SwitchRig(enable_switch=True) as rig:
+        original, spare = rig.relays['original'], rig.relays['spare']
+        rig.stage()
+        # Beat 10 is committed on the original machine while its reply is lost.
+        loss = original.intercept('/tick', 'after')
+        expect_lost_reply(original, '/tick', programme='R', beat=10)
+        if loss.response['state'] != 'advanced':
+            raise RuntimeError('the lost beat 10 tick was not committed')
+
+        switched = require(rig.switch(), 'switched')
+        if (switched['last_beat'], switched['next_beat']) != (10, 11):
+            raise RuntimeError('unexpected handover boundary')
+
+        # The original has yielded promotion; only the spare may advance programme R.
+        blocked = rig.playout('/tick', programme='R', beat=11)
+        if blocked['reason'] != 'promotion_yielded':
+            raise RuntimeError('the original machine kept promotion after yielding')
+        for beat in range(11, 21):
+            require(rig.playout('/tick', node='spare', programme='R', beat=beat), 'advanced')
+
+        b_receipt = spare.call('/lookup', programme='R', request_id='B')['receipt']
+        c_redelivery = spare.call(
+            '/receive',
+            command=original.call('/lookup', programme='R', request_id='C')['command'],
+        )
+        if b_receipt['receipt_id'] != 'R/air/2' or c_redelivery['state'] != 'withdrawn':
+            raise RuntimeError('the spare did not honour the inherited promises')
+
+        sealed = require(rig.desk('/seal', programme='R', report_id='night-end'), 'sealed')
+        reread = require(rig.desk('/read_report', report_id='night-end'), 'sealed')
+        if reread != sealed:
+            raise RuntimeError('the sealed shift report could not be re-read')
+        rows = sealed['report']['airings']
+        return {
+            'switch': switched,
+            'spare_airings': [row['receipt']['receipt_id'] for row in rows],
+            'beats': [row['beat'] for row in rows],
+            'withdrawn_redelivery': c_redelivery['state'],
+        }
+
+
 def main():
     sample_path = Path(__file__).resolve().parent / 'sample' / 'day.json'
     sample = json.loads(sample_path.read_text(encoding='utf-8'))
@@ -79,7 +122,8 @@ def main():
         directory = Path(temp)
         with running(make_playout_server(directory / 'playout.db')) as playout_url:
             result = run_day(sample, directory, playout_url)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+        switch_result = run_switch_demo()
+    print(json.dumps({'day': result, 'switch': switch_result}, ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

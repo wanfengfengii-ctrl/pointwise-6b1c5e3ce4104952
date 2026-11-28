@@ -61,6 +61,14 @@ class ReceiptLedger:
         )
         return [AirReceipt(**dict(row)) for row in rows]
 
+    def import_receipt(self, receipt):
+        self.connection.execute('''
+            INSERT OR IGNORE INTO air_receipts VALUES (
+                :programme, :request_id, :prompt_id, :beat, :sequence,
+                :receipt_id, :copy_id, :revision, :reviewer, :text
+            )
+        ''', asdict(receipt))
+
     def last_sequence(self, programme):
         return self.connection.execute(
             'SELECT COALESCE(MAX(sequence), 0) FROM air_receipts WHERE programme = ?', (programme,)

@@ -23,7 +23,18 @@ def main():
           f'expected_failures={len(result.expectedFailures)} '
           f'unexpected_successes={len(result.unexpectedSuccesses)} '
           f'result={"PASS" if successful else "FAIL"}')
-    return 0 if successful else 1
+    if not successful:
+        return 1
+
+    # The end-to-end relay drill exercises lost replies, resumable handover,
+    # spare continuation and the sealed shift report read-back.
+    from tests import switch_fixture
+    switch_fixture.check_baseline()
+    switch_fixture.check_switch()
+    switch_fixture.check_beat_boundary()
+    switch_fixture.check_pending_gate()
+    print('SWITCH DRILL result=PASS')
+    return 0
 
 
 if __name__ == '__main__':

@@ -31,6 +31,13 @@ def read_clock(connection, programme):
     return None if row is None else row['beat']
 
 
+def set_clock(connection, programme, beat):
+    connection.execute(
+        'INSERT INTO clocks VALUES (?, ?) ON CONFLICT (programme) DO UPDATE SET beat = excluded.beat',
+        (programme, beat),
+    )
+
+
 def tick(connection, lineups, inbox, receipts, programme, beat):
     lineup = lineups.get(programme)
     if lineup is None:

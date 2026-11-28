@@ -121,6 +121,11 @@ class SwitchRig(Rig):
     def playout(self, path, *, node="original", **body):
         return request_json(self.nodes[node].url, path, body)
 
+    def switch(self, programme="R", switch_id="night-swap", target="spare"):
+        return self.desk(
+            "/switch", programme=programme, switch_id=switch_id, target=target,
+        )
+
     def stage(self):
         copy = self.prepare()
         for request_id, beat in (("A", 10), ("B", 15), ("C", 20)):
@@ -177,5 +182,152 @@ def check_baseline():
                          ensure_ascii=False, sort_keys=True))
 
 
+def _expect(answer, state, **fields):
+    if answer.get("state") != state or any(answer.get(key) != value for key, value in fields.items()):
+        raise AssertionError(f"expected {state} {fields}: {answer}")
+    return answer
+
+
+def check_switch():
+    with SwitchRig(enable_switch=True) as rig:
+        original, spare = rig.relays["original"], rig.relays["spare"]
+        copy = rig.stage()
+
+        # Beat 10 is committed on the original while its reply is lost.
+        loss = original.intercept("/tick", "after")
+        expect_lost_reply(original, "/tick", programme="R", beat=10)
+        assert loss.response["state"] == "advanced", loss.response
+
+        # The spare cannot advance a programme it has not taken over.
+        probe = rig.playout("/tick", node="spare", programme="R", beat=11)
+        assert probe == {"state": "not_found"}, probe
+
+        # A lost yield reply is retried with the same switch id; the result is fixed.
+        answer = _attempt_lost_switch(rig, original)
+        assert answer["state"] == "switched", answer
+        switched = answer
+
+        # The original has yielded promotion and can no longer write.
+        _expect(rig.playout("/tick", programme="R", beat=11), "rejected", reason="promotion_yielded")
+        old_command = original.call("/lookup", programme="R", request_id="B")["command"]
+        _expect(original.call("/receive", command=old_command),
+                "rejected", reason="promotion_yielded")
+        _expect(original.call("/withdraw-known", programme="R", request_id="B"),
+                "rejected", reason="promotion_yielded")
+        # The original still serves the settled outcomes.
+        a = original.call("/lookup", programme="R", request_id="A")
+        assert a["state"] == "aired" and a["receipt"]["receipt_id"] == "R/air/1", a
+
+        # The spare picked up the clock, the pending promise and the settled history.
+        spare_lineup = spare.call("/lineup", programme="R")
+        assert spare_lineup["current"] == 10, spare_lineup
+        b, c = (spare.call("/lookup", programme="R", request_id=key) for key in "BC")
+        assert b["state"] == "accepted" and c["state"] == "withdrawn", (b, c)
+
+        # Same switch id is an idempotent read-back; changed parameters are refused.
+        assert rig.switch() == switched
+        _expect(rig.switch(target="other"), "rejected", reason="identity_mismatch")
+        _expect(rig.switch(switch_id="other-id"), "rejected", reason="switch_in_progress")
+        # A second switch for another programme can still be validated.
+        _expect(rig.switch(programme="missing", switch_id="missing-swap"),
+                "rejected", reason="unknown_programme")
+        _expect(rig.switch(programme="S", switch_id="unconf-swap", target="unconfigured"),
+                "rejected", reason="unknown_target")
+
+        # New admission/withdrawal on the programme now route to the spare.
+        readback = rig.desk("/status", programme="R", request_id="A")
+        assert readback["state"] == "aired", readback
+        assert readback["receipt"]["receipt_id"] == "R/air/1", readback
+        b_status = rig.desk("/status", programme="R", request_id="B")
+        assert b_status["state"] == "accepted" and b_status["beat"] == 15, b_status
+        # A fresh admission conflicts with B's confirmed window on the spare.
+        conflict = rig.admit("D", 16)
+        assert conflict["state"] == "rejected" and conflict["reason"] == "window_conflict", conflict
+
+        # A late redelivery of the withdrawn C must never air on the spare.
+        c_command = original.call("/lookup", programme="R", request_id="C")["command"]
+        _expect(spare.call("/receive", command=c_command), "withdrawn")
+
+        # Desk goes offline; the spare still walks its own persistent clock and airs B at 15.
+        rig.stop_desk()
+        ticks = []
+        for beat in range(11, 16):
+            ticks.append(_expect(rig.playout("/tick", node="spare", programme="R", beat=beat),
+                                 "advanced", beat=beat))
+        b_receipt = ticks[-1]["aired"]
+        assert len(b_receipt) == 1 and b_receipt[0]["receipt_id"] == "R/air/2", b_receipt
+        assert b_receipt[0]["beat"] == 15 and b_receipt[0]["text"] == copy["text"], b_receipt
+        # Replaying the old C delivery after it was due still cannot air.
+        _expect(spare.call("/receive", command=c_command), "withdrawn")
+        for beat in range(16, 21):
+            _expect(rig.playout("/tick", node="spare", programme="R", beat=beat), "advanced")
+
+        # Restart every service from the same databases; the demotion and takeover survive.
+        rig.restart_playout()
+        rig.restart_playout("spare")
+        rig.restart_desk()
+        _expect(rig.playout("/tick", programme="R", beat=11), "rejected", reason="promotion_yielded")
+        assert rig.switch() == switched
+
+        # The original receipt is still retrievable by its original request id, same first receipt.
+        a_status = rig.desk("/status", programme="R", request_id="A")
+        assert a_status["receipt"] == a["receipt"], (a_status, a)
+        evidence = rig.desk("/lineup", programme="R")
+        assert evidence["state"] == "finished" and evidence["current"] == 20, evidence
+
+        # Seal through the original closing entry point and re-read by the same report id.
+        sealed = rig.desk("/seal", programme="R", report_id="night-end")
+        assert sealed["state"] == "sealed", sealed
+        rows = sealed["report"]["airings"]
+        assert [row["receipt"]["receipt_id"] for row in rows] == ["R/air/1", "R/air/2"], rows
+        assert [row["beat"] for row in rows] == [10, 15], rows
+        assert rows[0]["copy"] == copy and rows[1]["copy"] == copy, rows
+        assert rig.desk("/read_report", report_id="night-end") == sealed
+
+        print(json.dumps({"switch": switched, "spare_airings": [a["receipt"], b_receipt[0]],
+                          "report_id": "night-end", "sequences": [1, 2]},
+                         ensure_ascii=False, sort_keys=True))
+
+
+def _attempt_lost_switch(rig, original):
+    original.intercept("/yield", "after")
+    first = rig.switch()
+    assert first == {"state": "pending", "reason": "original_unavailable"}, first
+    # The relay dropped the desk's reply; the same switch request is retried.
+    return rig.switch()
+
+
+def check_beat_boundary():
+    with SwitchRig(enable_switch=True) as rig:
+        rig.stage()
+        original, spare = rig.relays["original"], rig.relays["spare"]
+        # Beat 10 lost, then beat 11 is committed before the switch is requested.
+        original.intercept("/tick", "after")
+        expect_lost_reply(original, "/tick", programme="R", beat=10)
+        _expect(rig.playout("/tick", programme="R", beat=11), "advanced", beat=11)
+        switched = _expect(rig.switch(), "switched", last_beat=11, next_beat=12)
+        _expect(rig.playout("/tick", programme="R", beat=12), "rejected", reason="promotion_yielded")
+        _expect(rig.playout("/tick", node="spare", programme="R", beat=12), "advanced", beat=12)
+        assert spare.call("/lineup", programme="R")["current"] == 12
+        print(json.dumps({"boundary": switched}, ensure_ascii=False, sort_keys=True))
+
+
+def check_pending_gate():
+    with SwitchRig(enable_switch=True) as rig:
+        rig.stage()
+        original = rig.relays["original"]
+        # An unconfirmed send must be reconciled before the handover can proceed.
+        original.intercept("/receive", "before")
+        answer = rig.admit("D", 20)
+        assert answer["state"] == "pending", answer
+        _expect(rig.switch(), "pending", reason="unconfirmed_requests")
+        # No switching row exists yet, so the desk entry points stay usable.
+        assert rig.desk("/withdraw", programme="R", request_id="D")["state"] in {"pending", "withdrawn"}
+        print(json.dumps({"gate": "unconfirmed_requests"}, ensure_ascii=False, sort_keys=True))
+
+
 if __name__ == "__main__":
     check_baseline()
+    check_switch()
+    check_beat_boundary()
+    check_pending_gate()

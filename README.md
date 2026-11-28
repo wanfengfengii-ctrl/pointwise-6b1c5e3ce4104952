@@ -17,8 +17,11 @@ python3 -B demo.py
 
 ```sh
 python3 -B -m playout.http --db playout.db --port 8761
-python3 -B -m desk.http --db desk.db --playout http://127.0.0.1:8761 --port 8760
+python3 -B -m desk.http --db desk.db --playout http://127.0.0.1:8761 \
+    --switch-target spare=http://127.0.0.1:8762 --port 8760
 ```
+
+`--switch-target` 可重复，形如 `设备名=环回地址`，用于登记可接管本档的替机；不配置时值班台行为与原来一致。
 
 服务绑定本机回环地址。所有路径使用 `POST` 和 JSON 对象。正文格式错误返回 HTTP 400，未知路径返回 HTTP 404，业务裁决使用 HTTP 200 与 `state`。例如开档和推进首拍可以分别请求：
 
@@ -44,6 +47,7 @@ curl -sS http://127.0.0.1:8761/tick -H 'Content-Type: application/json' -d '{"pr
 | `/status` | `programme`, `request_id` | 读取待查、受理、拒绝、撤回或实播。查不到值班原号返回 `not_found`。 |
 | `/seal` | `programme`, `report_id` | `sealed` 固定并返回 `report`。结束条件或证据未齐时同号可重试，已固定的收场号不能换节目。 |
 | `/read_report` | `report_id` | `sealed` 复领原班报，未知号为 `not_found`。 |
+| `/switch` | `programme`, `switch_id`, `target` | 同档换机。核实或接管未完成返回 `pending`，成功返回 `switched` 及固定的 `last_beat`、`next_beat`。同号同参续办与复领，改参或另起换机返回 `rejected`。格式与裁决见 `SWITCH.md`。 |
 
 ## 播出 API 和拍表口径
 
@@ -53,4 +57,4 @@ curl -sS http://127.0.0.1:8761/tick -H 'Content-Type: application/json' -d '{"pr
 
 一天的操作顺序是导入拍表、登记原文、审核指定修订、生成文字试听并冻结、签发指定拍、按拍兑现和查单、完成末拍并封存、按原收场号复领。拍差按同节目声道计算。绝对差 0 至 4 的两个有效起拍冲突，差 5 可并存。播出端的收单、核退和走拍在各自本地事务中执行。值班端在未确定撤回时仍保留可能占用，已收命令的核退结果可跨重开读回。节目内首执序从 1 递增，末拍固定最终序界限，班报按该序核验和编排。班报的原提示文字和审核出处独立于后来修订。
 
-播出进程也提供供值班进程使用的本地接口 `/open`、`/lineup`、`/receive`、`/lookup`、`/withdraw-known`、`/evidence`。收单带完整冻结件和原号绑定，查单与核退带 `programme`、`request_id`，取证按 `programme`。直接使用这些内部路径需要遵守值班端签发的承诺，业务调用应由值班 API 办理。
+播出进程也提供供值班进程使用的本地接口 `/open`、`/lineup`、`/receive`、`/lookup`、`/withdraw-known`、`/evidence`、`/yield`、`/takeover`。收单带完整冻结件和原号绑定，查单与核退带 `programme`、`request_id`，取证按 `programme`。`/yield` 由值班换机流程调用，原机落持久降级标记并交回拍钟、待播承诺和已办首执；此后原机 `/tick`、`/receive`、`/withdraw-known` 以 `promotion_yielded` 拒绝写入，查单与取证仍可办。`/takeover` 由替机承接同一快照并从下一拍接续。直接使用这些内部路径需要遵守值班端签发的承诺，业务调用应由值班 API 办理。

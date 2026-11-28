@@ -7,21 +7,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from playout.clock import initialize_clock, read_clock, tick
+from playout.clock import initialize_clock, read_clock, set_clock, tick
+from playout.errors import BadInput, PeerUnavailable
+from playout.handover import HandoverStore, take_over, yield_shift
 from playout.inbox import CommandInbox, PlayCommand
 from playout.receipts import ReceiptLedger
 from programme.lineup import LineupStore
 from programme.opening import open_programme
 from programme.segments import is_beat
 from programme.shift import get_shift
-
-
-class BadInput(ValueError):
-    pass
-
-
-class PeerUnavailable(Exception):
-    pass
 
 
 @contextmanager
@@ -123,7 +117,7 @@ def server_for(handler, host, port):
 class PlayoutHandler(JsonHandler):
     def dispatch(self, path, body):
         with database(self.server.db_path) as connection:
-            write = path in {'/open', '/tick', '/receive', '/withdraw-known'}
+            write = path in {'/open', '/tick', '/receive', '/withdraw-known', '/yield', '/takeover'}
             with transaction(connection, write=write):
                 return self.handle_playout(connection, path, body)
 
@@ -131,20 +125,37 @@ class PlayoutHandler(JsonHandler):
         lineups = LineupStore(connection)
         receipts = ReceiptLedger(connection)
         inbox = CommandInbox(connection)
+        handovers = HandoverStore(connection)
         if path == '/open':
             params = decode(body, 'programme', 'lineup')
             return open_programme(lineups, params['programme'], params['lineup'])
+        if path == '/yield':
+            params = decode(body, 'programme', 'switch_id')
+            return yield_shift(
+                connection, lineups, inbox, receipts, handovers,
+                params['programme'], params['switch_id'],
+            )
+        if path == '/takeover':
+            return take_over(connection, lineups, inbox, receipts, handovers, body)
         if path == '/tick':
-            return tick(connection, lineups, inbox, receipts, **decode(body, 'programme', 'beat'))
+            params = decode(body, 'programme', 'beat')
+            if handovers.is_demoted(params['programme']):
+                return {'state': 'rejected', 'reason': 'promotion_yielded',
+                        'current': read_clock(connection, params['programme'])}
+            return tick(connection, lineups, inbox, receipts, **params)
         if path == '/receive':
             source = decode(body, 'command')['command']
             command = PlayCommand(**decode(source, *PlayCommand.__dataclass_fields__))
+            if handovers.is_demoted(command.programme):
+                return {'state': 'rejected', 'reason': 'promotion_yielded'}
             lineup = lineups.get(command.programme)
             current = read_clock(connection, command.programme)
             return inbox.receive(command, lineup, current)
         if path in {'/lookup', '/withdraw-known'}:
             params = decode(body, 'programme', 'request_id')
             if path == '/withdraw-known':
+                if handovers.is_demoted(params['programme']):
+                    return {'state': 'rejected', 'reason': 'promotion_yielded'}
                 return inbox.withdraw_known(**params)
             return inbox.outcome(inbox.get(**params))
         if path in {'/lineup', '/evidence'}:
@@ -165,6 +176,7 @@ def make_playout_server(db_path, host='127.0.0.1', port=0):
         initialize_clock(connection)
         CommandInbox(connection).initialize()
         ReceiptLedger(connection).initialize()
+        HandoverStore(connection).initialize()
     server = server_for(PlayoutHandler, host, port)
     server.db_path = db_path
     return server

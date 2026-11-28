@@ -74,6 +74,20 @@ class CommandInbox:
         )
         return [self._read(row).command for row in rows]
 
+    def list_all(self, programme):
+        rows = self.connection.execute(
+            'SELECT * FROM commands WHERE programme = ? ORDER BY request_id', (programme,),
+        )
+        return [self._read(row) for row in rows]
+
+    def import_entry(self, entry):
+        self.connection.execute('''
+            INSERT INTO commands VALUES (
+                :programme, :request_id, :prompt_id, :beat, :copy_id,
+                :revision, :reviewer, :text, :state
+            )
+        ''', {**asdict(entry.command), 'state': entry.state})
+
     def withdraw_known(self, programme, request_id):
         entry = self.get(programme, request_id)
         if entry is None or entry.state != 'accepted':
